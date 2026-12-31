@@ -23,6 +23,7 @@ class Application:
         self.engine = None
         self.probe = None
         self.tray = None
+        self.tray_ready = False
         self.messages = queue.Queue()
         self.closed = False
         self.hover = ""
@@ -61,7 +62,7 @@ class Application:
         root.resizable(False,False)
         root.overrideredirect(True)
         root.attributes("-topmost",self.topmost)
-        root.protocol("WM_DELETE_WINDOW", self.quit)
+        root.protocol("WM_DELETE_WINDOW", self.close_window)
         self.canvas = tk.Canvas(root,width=design.W,height=design.H,bg=design.BG,
                                 highlightthickness=0,borderwidth=0)
         self.canvas.pack()
@@ -131,7 +132,7 @@ class Application:
     def press(self,event):
         h=self.hit(event.x,event.y)
         if h:
-            {"settings":self.settings,"hide":self.hide,"close":self.quit,
+            {"settings":self.settings,"hide":self.hide,"close":self.close_window,
              "pause":self.toggle_pause,"export":self.export}[h]()
         elif event.y<58:
             self.drag_origin=(event.x_root-self.root.winfo_x(),event.y_root-self.root.winfo_y())
@@ -186,14 +187,28 @@ class Application:
                 pystray.MenuItem("Выйти",lambda *_:self.messages.put("quit")),
             )
             icon=pystray.Icon("ALTESOLTracker",design.tray_image(),"ALTESOL Tracker",menu)
+            def setup(tray_icon):
+                try:
+                    tray_icon.visible=True
+                except Exception:
+                    logging.exception("System tray could not show its icon")
+                    self.messages.put("tray_failed")
+                    try:tray_icon.stop()
+                    except Exception:logging.exception("Failed to stop tray")
+                else:
+                    self.messages.put("tray_ready")
+
             def run():
-                try:icon.run()
+                try:icon.run(setup=setup)
                 except Exception:
                     logging.exception("System tray failed")
+                finally:
                     self.messages.put("tray_failed")
             self.tray=icon
             threading.Thread(target=run,daemon=True,name="altesol-tray").start()
         except Exception:
+            self.tray=None
+            self.tray_ready=False
             logging.exception("System tray not available")
 
     def handle_messages(self):
@@ -202,7 +217,13 @@ class Application:
         try:
             while True:
                 action=self.messages.get_nowait()
-                if action=="tray_failed":
+                if action=="tray_ready":
+                    if self.tray is not None:
+                        self.tray_ready=True
+                        if self.root.state()=="iconic":
+                            self.root.withdraw()
+                elif action=="tray_failed":
+                    self.tray_ready=False
                     self.tray=None
                     self.show()
                 elif action=="show":self.show()
@@ -214,9 +235,20 @@ class Application:
             pass
         self.root.after(100,self.handle_messages)
 
+    def close_window(self):
+        if self.closed:return
+        if self.demo:
+            self.quit()
+        elif self.tray is not None:
+            self.hide()
+        elif messagebox.askyesno("ALTESOL Tracker",
+                "Системный трей недоступен. Завершить программу и остановить учёт времени?",
+                parent=self.root):
+            self.quit()
+
     def hide(self):
         if self.closed:return
-        if self.tray:
+        if self.tray_ready:
             self.root.withdraw()
         else:
             # Fallback keeps a recoverable taskbar window.
@@ -233,7 +265,7 @@ class Application:
 
     def on_map(self,event):
         if event.widget is self.root and not self.closed:
-            self.root.after_idle(lambda: self.root.overrideredirect(True) if not self.closed else None)
+            self.root.after_idle(lambda: self.root.overrideredirect(True) if not self.closed and self.root.state()=="normal" else None)
 
     def export(self):
         if self.demo:
